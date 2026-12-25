@@ -97,7 +97,7 @@ enum SponsorBlockMode: String, CaseIterable, Identifiable, Codable {
 }
 
 enum CookieSource: String, CaseIterable, Identifiable, Codable {
-    case off, safari, chrome, firefox, brave, edge, helium
+    case off, safari, chrome, firefox, brave, edge, helium, ardia
 
     var id: String { rawValue }
     var label: String {
@@ -109,14 +109,25 @@ enum CookieSource: String, CaseIterable, Identifiable, Codable {
         case .brave:   return "Brave"
         case .edge:    return "Edge"
         case .helium:  return "Helium"
+        case .ardia:   return "Ardia"
         }
     }
-    /// Name passed to yt-dlp's `--cookies-from-browser`. Helium isn't in
-    /// yt-dlp's supported-browser set upstream, so it comes through an
-    /// exported cookie file instead (see HeliumCookieBridge).
+    var usesNativeChromiumBridge: Bool {
+        chromiumBridgeBrowser != nil
+    }
+    nonisolated var chromiumBridgeBrowser: HeliumCookieBridge.Browser? {
+        switch self {
+        case .helium: return .helium
+        case .ardia:  return .ardia
+        default:      return nil
+        }
+    }
+    /// Name passed to yt-dlp's `--cookies-from-browser`. Helium and Ardia
+    /// aren't in yt-dlp's supported-browser set upstream, so they go
+    /// through an exported cookie file instead (see HeliumCookieBridge).
     var ytdlpName: String? {
         switch self {
-        case .off, .helium: return nil
+        case .off, .helium, .ardia: return nil
         default: return rawValue
         }
     }
@@ -527,6 +538,9 @@ final class AppSettings {
     var heliumProfile: String {
         didSet { UserDefaults.standard.set(heliumProfile, forKey: "heliumProfile") }
     }
+    var ardiaProfile: String {
+        didSet { UserDefaults.standard.set(ardiaProfile, forKey: "ardiaProfile") }
+    }
     var cookieSource: CookieSource {
         didSet {
             UserDefaults.standard.set(cookieSource.rawValue, forKey: "cookieSource")
@@ -608,6 +622,7 @@ final class AppSettings {
         self.sponsorBlockCategories = Set(storedCats.compactMap { SponsorCategory(rawValue: $0) })
         self.hasCompletedOnboarding = (d.object(forKey: "hasCompletedOnboarding") as? Bool) ?? false
         self.heliumProfile = d.string(forKey: "heliumProfile") ?? ""
+        self.ardiaProfile = d.string(forKey: "ardiaProfile") ?? ""
         self.cookieSource = CookieSource(rawValue: d.string(forKey: "cookieSource") ?? "") ?? .off
         self.autoUpdateYtDlpOnLaunch = (d.object(forKey: "autoUpdateYtDlpOnLaunch") as? Bool) ?? true
         self.autoCheckForUpdates     = (d.object(forKey: "autoCheckForUpdates") as? Bool) ?? true
@@ -630,11 +645,15 @@ final class AppSettings {
             sc = Set(SupportedSite.allCases.filter { $0 != .generic })
         }
         // Migration: If user previously chose a cookieSource != .off but siteCookies was empty,
-        // activate all sites so cookies don't silently do nothing.
-        if sc.isEmpty && (CookieSource(rawValue: d.string(forKey: "cookieSource") ?? "") ?? .off) != .off {
+        // activate all sites and persist so cookies don't silently do nothing.
+        let migratedSiteCookies = sc.isEmpty && (CookieSource(rawValue: d.string(forKey: "cookieSource") ?? "") ?? .off) != .off
+        if migratedSiteCookies {
             sc = Set(SupportedSite.allCases.filter { $0 != .generic })
         }
         self.siteCookies = sc
+        if migratedSiteCookies {
+            d.set(sc.map(\.rawValue).sorted(), forKey: "siteCookies")
+        }
         self.rateLimitKBps = (d.object(forKey: "rateLimitKBps") as? Int) ?? 0
         self.defaultDevicePreset = DevicePreset(rawValue: d.string(forKey: "defaultDevicePreset") ?? "") ?? .none
 
@@ -649,6 +668,14 @@ final class AppSettings {
     /// Returns the effective cookie source for a given URL.
     /// When a global cookie source is selected, cookies are supplied to enabled
     /// supported sites and to unlisted/generic links.
+    func chromiumProfile(for source: CookieSource) -> String {
+        switch source {
+        case .ardia:  return ardiaProfile
+        case .helium: return heliumProfile
+        default:      return ""
+        }
+    }
+
     func cookieSource(for url: String) -> CookieSource {
         guard cookieSource != .off else { return .off }
         let site = SupportedSite.match(url: url)

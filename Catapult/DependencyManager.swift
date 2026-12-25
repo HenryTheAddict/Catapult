@@ -127,30 +127,112 @@ final class DependencyManager {
         return env
     }
 
+    private struct BinarySignature: Codable, Equatable {
+        let modifiedAt: Double
+        let size: Int64
+
+        static func of(_ url: URL) -> BinarySignature? {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let date = attrs[.modificationDate] as? Date,
+                  let size = (attrs[.size] as? NSNumber)?.int64Value else { return nil }
+            return BinarySignature(modifiedAt: date.timeIntervalSince1970, size: size)
+        }
+    }
+
+    private struct VerifiedBinariesCache: Codable {
+        var ytDlpSignature: BinarySignature?
+        var ytDlpVersion: String?
+        var ffmpegSignature: BinarySignature?
+        var ffmpegVersion: String?
+        var ffmpegUsable: Bool = false
+    }
+
+    private static let verifiedCacheKey = "catapult.verifiedBinaries.v1"
+
+    private func loadVerifiedCache() -> VerifiedBinariesCache {
+        guard let data = UserDefaults.standard.data(forKey: Self.verifiedCacheKey),
+              let decoded = try? JSONDecoder().decode(VerifiedBinariesCache.self, from: data) else {
+            return VerifiedBinariesCache()
+        }
+        return decoded
+    }
+
+    private func saveVerifiedCache(_ cache: VerifiedBinariesCache) {
+        if let data = try? JSONEncoder().encode(cache) {
+            UserDefaults.standard.set(data, forKey: Self.verifiedCacheKey)
+        }
+    }
+
+    private func invalidateVerifiedCache() {
+        UserDefaults.standard.removeObject(forKey: Self.verifiedCacheKey)
+    }
+
     private init() {}
 
     @MainActor
     func ensureInstalled() async {
         state = .checking
         do {
+            var cache = loadVerifiedCache()
+            var cacheChanged = false
+
             if !FileManager.default.fileExists(atPath: ytDlpPath.path) {
                 try await downloadYtDlp()
+                cache.ytDlpSignature = nil
+                cache.ytDlpVersion = nil
+                cacheChanged = true
             }
             if !FileManager.default.fileExists(atPath: ffmpegPath.path) {
                 try await downloadFfmpeg()
+                cache.ffmpegSignature = nil
+                cache.ffmpegVersion = nil
+                cache.ffmpegUsable = false
+                cacheChanged = true
             }
-            // A present-but-broken ffmpeg (truncated download, wrong arch,
-            // missing encoders) is what surfaces to users as
-            // "Postprocessing: Encoder not found". Catch it here.
-            if await !ffmpegIsUsable() {
-                state = .installing("ffmpeg")
-                try? FileManager.default.removeItem(at: ffmpegPath)
-                try? FileManager.default.removeItem(at: ffprobePath)
-                try await downloadFfmpeg()
+
+            let currentFfmpegSig = BinarySignature.of(ffmpegPath)
+            let ffmpegCachedValid = cache.ffmpegUsable
+                && currentFfmpegSig != nil
+                && cache.ffmpegSignature == currentFfmpegSig
+                && !(cache.ffmpegVersion?.isEmpty ?? true)
+
+            if ffmpegCachedValid {
+                ffmpegVersion = cache.ffmpegVersion
+            } else {
+                // A present-but-broken ffmpeg (truncated download, wrong arch,
+                // missing encoders) is what surfaces to users as
+                // "Postprocessing: Encoder not found". Catch it here.
+                if await !ffmpegIsUsable() {
+                    state = .installing("ffmpeg")
+                    try? FileManager.default.removeItem(at: ffmpegPath)
+                    try? FileManager.default.removeItem(at: ffprobePath)
+                    try await downloadFfmpeg()
+                }
+                if let full = try? await runForOutput(ffmpegPath, ["-version"]) {
+                    ffmpegVersion = full.split(separator: "\n").first.map(String.init) ?? full
+                }
+                cache.ffmpegSignature = BinarySignature.of(ffmpegPath)
+                cache.ffmpegVersion = ffmpegVersion
+                cache.ffmpegUsable = true
+                cacheChanged = true
             }
-            ytDlpVersion  = try? await runForOutput(ytDlpPath, ["--version"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let full = try? await runForOutput(ffmpegPath, ["-version"]) {
-                ffmpegVersion = full.split(separator: "\n").first.map(String.init) ?? full
+
+            let currentYtDlpSig = BinarySignature.of(ytDlpPath)
+            let ytDlpCachedValid = currentYtDlpSig != nil
+                && cache.ytDlpSignature == currentYtDlpSig
+                && !(cache.ytDlpVersion?.isEmpty ?? true)
+
+            if ytDlpCachedValid {
+                ytDlpVersion = cache.ytDlpVersion
+            } else {
+                ytDlpVersion = try? await runForOutput(ytDlpPath, ["--version"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                cache.ytDlpSignature = BinarySignature.of(ytDlpPath)
+                cache.ytDlpVersion = ytDlpVersion
+                cacheChanged = true
+            }
+
+            if cacheChanged {
+                saveVerifiedCache(cache)
             }
             state = .ready
         } catch {
@@ -208,10 +290,15 @@ final class DependencyManager {
 
     @MainActor
     func updateYtDlp() async {
+        invalidateVerifiedCache()
         state = .installing("yt-dlp")
         do {
             try await downloadYtDlp()
             ytDlpVersion = try? await runForOutput(ytDlpPath, ["--version"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            var cache = loadVerifiedCache()
+            cache.ytDlpSignature = BinarySignature.of(ytDlpPath)
+            cache.ytDlpVersion = ytDlpVersion
+            saveVerifiedCache(cache)
             state = .ready
         } catch {
             state = .error(error.localizedDescription)
@@ -220,6 +307,7 @@ final class DependencyManager {
 
     @MainActor
     func reinstallFfmpeg() async {
+        invalidateVerifiedCache()
         state = .installing("ffmpeg")
         do {
             try? FileManager.default.removeItem(at: ffmpegPath)
@@ -228,6 +316,11 @@ final class DependencyManager {
             if let full = try? await runForOutput(ffmpegPath, ["-version"]) {
                 ffmpegVersion = full.split(separator: "\n").first.map(String.init) ?? full
             }
+            var cache = loadVerifiedCache()
+            cache.ffmpegSignature = BinarySignature.of(ffmpegPath)
+            cache.ffmpegVersion = ffmpegVersion
+            cache.ffmpegUsable = await ffmpegIsUsable()
+            saveVerifiedCache(cache)
             state = .ready
         } catch {
             state = .error(error.localizedDescription)
@@ -236,6 +329,7 @@ final class DependencyManager {
 
     @MainActor
     func troubleshootForDownloadFailure(message: String) async -> Bool {
+        invalidateVerifiedCache()
         let lower = message.lowercased()
         let shouldRefreshFfmpeg = !FileManager.default.fileExists(atPath: ffmpegPath.path) ||
             lower.contains("ffmpeg") ||

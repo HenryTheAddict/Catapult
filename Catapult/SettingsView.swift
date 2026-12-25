@@ -919,15 +919,38 @@ private struct NetworkSettingsTab: View {
     @State private var cookieStatus: String?
     @State private var checkingCookies = false
     private func checkCookies(refresh: Bool) {
+        let source = settings.cookieSource
         checkingCookies = true
         Task {
-            let result = await CookieArgs.resolve(for: "https://www.youtube.com", source: .helium, refresh: refresh)
+            let result = await CookieArgs.resolve(for: "https://www.youtube.com", source: source, refresh: refresh)
             defer { result.cleanup() }
-            cookieStatus = result.error ?? "Cookies readable from \(result.profile ?? "Helium"). Site sign-in is checked during download."
+            cookieStatus = result.error ?? "Cookies readable from \(result.profile ?? source.label). Site sign-in is checked during download."
             checkingCookies = false
+            restoreSettingsWindowFocus()
         }
     }
+
+    @MainActor
+    private func restoreSettingsWindowFocus() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows
+            .filter { $0.isVisible && $0.canBecomeKey }
+            .forEach { $0.makeKeyAndOrderFront(nil) }
+    }
     @Environment(AppSettings.self) private var settings
+
+    private var profileBinding: Binding<String> {
+        Binding(
+            get: { settings.chromiumProfile(for: settings.cookieSource) },
+            set: { newValue in
+                switch settings.cookieSource {
+                case .ardia:  settings.ardiaProfile = newValue
+                case .helium: settings.heliumProfile = newValue
+                default: break
+                }
+            }
+        )
+    }
 
     var body: some View {
         @Bindable var s = settings
@@ -945,9 +968,9 @@ private struct NetworkSettingsTab: View {
                     .labelsHidden()
                     .frame(width: 220)
                 }
-                if s.cookieSource == .helium {
+                if s.cookieSource.usesNativeChromiumBridge {
                     SettingsDivider()
-                    Picker("Profile", selection: $s.heliumProfile) {
+                    Picker("Profile", selection: profileBinding) {
                         Text("Automatic (last used)").tag("")
                         ForEach(profiles) { profile in Text(profile.label).tag(profile.id) }
                     }
@@ -1034,8 +1057,16 @@ private struct NetworkSettingsTab: View {
                                   isOn: $s.autoUpdateYtDlpOnLaunch)
             }
         }
-        .task { profiles = await Task.detached { HeliumCookieBridge.profiles() }.value }
+        .task(id: settings.cookieSource) {
+            cookieStatus = nil
+            guard let browser = settings.cookieSource.chromiumBridgeBrowser else {
+                profiles = []
+                return
+            }
+            profiles = await Task.detached { HeliumCookieBridge.profiles(browser: browser) }.value
+        }
         .onChange(of: settings.heliumProfile) { _, _ in cookieStatus = nil }
+        .onChange(of: settings.ardiaProfile) { _, _ in cookieStatus = nil }
     }
 }
 
@@ -2357,7 +2388,7 @@ struct GalleryView: View {
                         ForEach(filtered) { entry in MediaGalleryCard(entry: entry) }
                     }
                 } else {
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(filtered.enumerated()), id: \.element.id) { index, entry in
                             HistoryRow(entry: entry)
                                 .contextMenu {
@@ -2387,9 +2418,12 @@ struct GalleryView: View {
             }
         }
         .task(id: settings.downloadFolderPath) {
+            let folder = settings.downloadFolderURL
+            library.startWatching(folder: folder)
+            defer { library.stopWatching() }
             while !Task.isCancelled {
-                await library.refresh(folder: settings.downloadFolderURL)
-                try? await Task.sleep(for: .seconds(2))
+                await library.refresh(folder: folder)
+                try? await Task.sleep(for: .seconds(10))
             }
         }
     }
@@ -2439,7 +2473,7 @@ private struct HistoryRow: View {
                         .foregroundStyle(.secondary)
                     if let s = entry.fileSizeBytes {
                         Text("•").foregroundStyle(.tertiary)
-                        Text(ByteCountFormatter.string(fromByteCount: s, countStyle: .file))
+                        Text(MediaFormatting.fileSize(s))
                             .foregroundStyle(.secondary)
                     }
                     Text("•").foregroundStyle(.tertiary)

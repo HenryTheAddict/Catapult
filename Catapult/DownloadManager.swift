@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import AppKit
 import ImageIO
+import AVFoundation
 
 enum DownloadMode: String, CaseIterable, Codable {
     case video         // full quality video+audio
@@ -874,6 +875,23 @@ final class DownloadManager {
         guard let dir = thumbnailCacheDirectory() else { return nil }
         let output = dir.appendingPathComponent("\(itemID.uuidString).jpg")
 
+        let asset = AVURLAsset(url: file)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480, height: 270)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        for timestamp in [1.0, 3.0, 0.0] {
+            if let result = try? await generator.image(at: CMTime(seconds: timestamp, preferredTimescale: 600)),
+               cgImageHasVisibleContent(result.image) {
+                let bitmap = NSBitmapImageRep(cgImage: result.image)
+                if let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8]),
+                   (try? jpeg.write(to: output, options: .atomic)) != nil {
+                    return output
+                }
+            }
+        }
+
         for timestamp in [1.0, 3.0, 5.0, 0.0] {
             if await extractFrame(from: file, at: timestamp, to: output, ffmpeg: ffmpeg) {
                 if imageHasVisibleContent(output) {
@@ -935,7 +953,10 @@ final class DownloadManager {
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return false
         }
+        return cgImageHasVisibleContent(image)
+    }
 
+    private static func cgImageHasVisibleContent(_ image: CGImage) -> Bool {
         let width = 32
         let height = 18
         let bytesPerPixel = 4
@@ -1124,7 +1145,7 @@ final class DownloadManager {
                 item.progress = item.transfer.fraction ?? 0
                 item.progressEstimated = item.transfer.isEstimated
                 if let speed = (progress["speed"] as? NSNumber)?.doubleValue, speed > 0 {
-                    item.speed = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .binary) + "/s"
+                    item.speed = MediaFormatting.binarySpeed(speed)
                 } else { item.speed = "" }
                 if let eta = (progress["eta"] as? NSNumber)?.doubleValue, eta.isFinite && eta >= 0 {
                     item.eta = "\(Int(eta))s"
@@ -1236,12 +1257,18 @@ final class DownloadManager {
             return
         }
         if container == .mp4 {
-            // Ensure audio is AAC when container is MP4 so it is playable on Apple devices.
-            args.append(contentsOf: ["--recode-video", "mp4"])
-            args.append(contentsOf: [
-                "--postprocessor-args",
-                "VideoConvertor:-c:v copy -c:a aac -b:a \(audioBitrateKbps)k"
-            ])
+            if preferCompat {
+                // Compatibility mode already prioritizes avc1/mp4a streams, so remux
+                // directly instead of running a second full-file AAC re-encode pass.
+                args.append(contentsOf: ["--remux-video", "mp4"])
+            } else {
+                // When non-MP4 codecs (e.g. Opus audio) are allowed, transcode audio to AAC.
+                args.append(contentsOf: ["--recode-video", "mp4"])
+                args.append(contentsOf: [
+                    "--postprocessor-args",
+                    "VideoConvertor:-c:v copy -c:a aac -b:a \(audioBitrateKbps)k"
+                ])
+            }
         }
     }
 

@@ -39,6 +39,10 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
         guard let f = outputFile else { return false }
         return FileManager.default.fileExists(atPath: f.path)
     }
+
+    var canonicalPath: String? {
+        outputFile?.standardizedFileURL.path
+    }
 }
 
 @Observable
@@ -52,6 +56,8 @@ final class HistoryStore {
 
     private let maxEntries = 1000
     private let storeURL: URL
+    private var entryIDs: Set<UUID> = []
+    private let saveQueue = DispatchQueue(label: "h3nry.Catapult.history.save", qos: .utility)
 
     private init() {
         let base = DependencyManager.shared.supportDirectory
@@ -105,19 +111,32 @@ final class HistoryStore {
         // Dedupe by id — re-runs of retry shouldn't produce two entries.
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: 0)
+        entryIDs.insert(entry.id)
         if entries.count > maxEntries {
+            for removed in entries.suffix(entries.count - maxEntries) {
+                entryIDs.remove(removed.id)
+            }
             entries.removeLast(entries.count - maxEntries)
         }
         save()
+        if outcome == .finished {
+            Task { await MediaLibrary.shared.refreshIfNeeded() }
+        }
+    }
+
+    func contains(id: UUID) -> Bool {
+        entryIDs.contains(id)
     }
 
     func remove(_ entry: HistoryEntry) {
         entries.removeAll { $0.id == entry.id }
+        entryIDs.remove(entry.id)
         save()
     }
 
     func clearAll() {
         entries.removeAll()
+        entryIDs.removeAll()
         save()
     }
 
@@ -135,7 +154,10 @@ final class HistoryStore {
     private func save() {
         do {
             let data = try JSONEncoder().encode(entries)
-            try data.write(to: storeURL, options: .atomic)
+            let url = storeURL
+            saveQueue.async {
+                try? data.write(to: url, options: .atomic)
+            }
         } catch {
             // History is non-critical; swallow.
         }
@@ -145,6 +167,7 @@ final class HistoryStore {
         guard let data = try? Data(contentsOf: storeURL) else { return }
         if let decoded = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
             self.entries = decoded
+            self.entryIDs = Set(decoded.map(\.id))
         }
     }
 }

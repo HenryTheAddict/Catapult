@@ -477,9 +477,14 @@ struct CutWindowHost: View {
             title = info["title"] as? String ?? url; uploader = info["uploader"] as? String ?? ""
             duration = (info["duration"] as? NSNumber)?.doubleValue ?? 0
             thumbnailURL = (info["thumbnail"] as? String).flatMap(URL.init(string:))
-            if let response = await run(dependencies.ytDlpPath, common + ["-g", "-f", "b[ext=mp4][protocol^=https][vcodec!=none][acodec!=none]/b", url]),
-               let first = response.split(separator: "\n").first { previewURL = URL(string: String(first)) }
-            else { previewError = "Preview unavailable. You can still export a valid selection." }
+            if let directPreview = CutStreamSelector.previewURL(from: info) {
+                previewURL = directPreview
+            } else if let response = await run(dependencies.ytDlpPath, common + ["-g", "-f", "b[ext=mp4][protocol^=https][vcodec!=none][acodec!=none]/b", url]),
+                      let first = response.split(separator: "\n").first {
+                previewURL = URL(string: String(first))
+            } else {
+                previewError = "Preview unavailable. You can still export a valid selection."
+            }
         }
         guard !Task.isCancelled else { return }
         guard duration.isFinite, duration > 0 else { duration = 0; loadError = "This source has no usable duration for trimming."; return }
@@ -502,6 +507,48 @@ struct CutWindowHost: View {
                                 cutStart: startSeconds, cutEnd: endSeconds,
                                 overrides: DownloadOverrides(videoQuality: videoQuality, videoContainer: videoContainer, audioFormat: audioFormat),
                                 source: source, clipAccuracy: accuracy)
+    }
+}
+
+nonisolated enum CutStreamSelector {
+    static func previewURL(from info: [String: Any]) -> URL? {
+        if let formats = info["formats"] as? [[String: Any]], !formats.isEmpty {
+            let candidates = formats.compactMap { entry -> (score: (Int, Double), isPreferredMP4: Bool, url: URL)? in
+                guard let urlString = entry["url"] as? String,
+                      let url = URL(string: urlString),
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http" else { return nil }
+                let ext = (entry["ext"] as? String ?? "").lowercased()
+                let note = (entry["format_note"] as? String ?? "").lowercased()
+                let vcodec = (entry["vcodec"] as? String ?? "").lowercased()
+                let acodec = (entry["acodec"] as? String ?? "").lowercased()
+                guard ext != "mhtml", note != "storyboard", vcodec != "none", acodec != "none" else { return nil }
+                let proto = (entry["protocol"] as? String ?? "").lowercased()
+                let isHTTPSMP4 = (ext == "mp4") && (proto.hasPrefix("https") || proto == "http")
+                let height = (entry["height"] as? NSNumber)?.intValue ?? 0
+                let tbr = (entry["tbr"] as? NSNumber)?.doubleValue ?? 0
+                return ((height, tbr), isHTTPSMP4, url)
+            }
+            if let bestMP4 = candidates.filter(\.isPreferredMP4).max(by: { $0.score < $1.score }) {
+                return bestMP4.url
+            }
+            if let bestAny = candidates.max(by: { $0.score < $1.score }) {
+                return bestAny.url
+            }
+        }
+        if info["requested_formats"] == nil,
+           let urlString = info["url"] as? String,
+           let url = URL(string: urlString),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            let ext = (info["ext"] as? String ?? "").lowercased()
+            let vcodec = (info["vcodec"] as? String ?? "").lowercased()
+            let acodec = (info["acodec"] as? String ?? "").lowercased()
+            if ext != "mhtml", vcodec != "none", acodec != "none" {
+                return url
+            }
+        }
+        return nil
     }
 }
 

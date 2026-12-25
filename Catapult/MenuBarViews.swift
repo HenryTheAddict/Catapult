@@ -777,10 +777,10 @@ struct DownloadBentoCard: View {
                 Image(systemName: available ? "checkmark.circle" : "exclamationmark.circle")
                 Text(available ? "Saved" : "File unavailable")
                 Spacer(minLength: 0)
-                if let bytes = fileSize { Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
+                if let bytes = fileSize { Text(MediaFormatting.fileSize(bytes)) }
             }.font(.system(size: 10)).foregroundStyle(.secondary)
             HStack(spacing: 4) {
-                if let file { MediaFileActions(file: file, mode: item.mode, onFocusChange: { actionFocused = $0 }) }
+                if let file { MediaFileActions(file: file, mode: item.mode, isAvailable: available, onFocusChange: { actionFocused = $0 }) }
                 Spacer(minLength: 0)
                 Button {
                     NSPasteboard.general.clearContents()

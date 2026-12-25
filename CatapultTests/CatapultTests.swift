@@ -393,6 +393,115 @@ struct TrimTimelineTests {
     }
 }
 
+struct OptimizationTests {
+    @Test func cookieSourceSupportsArdiaNativeBridge() async {
+        await MainActor.run {
+            #expect(CookieSource.ardia.usesNativeChromiumBridge)
+            #expect(CookieSource.helium.usesNativeChromiumBridge)
+            #expect(!CookieSource.safari.usesNativeChromiumBridge)
+            #expect(CookieSource.ardia.ytdlpName == nil)
+            #expect(CookieSource.ardia.chromiumBridgeBrowser == .ardia)
+        }
+    }
+
+    @Test func discoversAndSelectsNonEmptyProfileFromLocalStateFallbacks() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let emptyDir = root.appendingPathComponent("Profile Default")
+        let defaultDir = root.appendingPathComponent("Default")
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+        try Data().write(to: emptyDir.appendingPathComponent("Cookies"))
+        try Data("SQLite format 3\0fixture-cookies".utf8).write(to: defaultDir.appendingPathComponent("Cookies"))
+
+        let localState: [String: Any] = [
+            "profile": [
+                "last_active_profiles": ["Profile Default", "Default"],
+                "info_cache": [
+                    "Default": ["name": "Your Ardia"],
+                    "Profile Default": ["name": "Person 1"],
+                ],
+            ]
+        ]
+        let stateData = try JSONSerialization.data(withJSONObject: localState)
+        try stateData.write(to: root.appendingPathComponent("Local State"))
+
+        let profiles = HeliumCookieBridge.profiles(browser: .ardia, roots: [root.path])
+        #expect(profiles.count == 2)
+        #expect(Set(profiles.map(\.label)) == Set(["Your Ardia", "Person 1"]))
+
+        let selected = HeliumCookieBridge.selectedProfile("", browser: .ardia, roots: [root.path])
+        #expect(selected?.label == "Your Ardia")
+    }
+
+    @Test func cutStreamSelectorExtractsBestMuxedMP4WithoutSecondProcess() {
+        let info: [String: Any] = [
+            "formats": [
+                [
+                    "ext": "mhtml",
+                    "format_note": "storyboard",
+                    "url": "https://example.org/sb.mhtml",
+                ],
+                [
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "height": 1080,
+                    "tbr": 4000.0,
+                    "url": "https://example.org/video-only.mp4",
+                ],
+                [
+                    "ext": "webm",
+                    "protocol": "https",
+                    "vcodec": "vp9",
+                    "acodec": "opus",
+                    "height": 720,
+                    "tbr": 1800.0,
+                    "url": "https://example.org/muxed.webm",
+                ],
+                [
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1.64001f",
+                    "acodec": "mp4a.40.2",
+                    "height": 720,
+                    "tbr": 1500.0,
+                    "url": "https://example.org/muxed-720.mp4",
+                ],
+                [
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1.42001e",
+                    "acodec": "mp4a.40.2",
+                    "height": 360,
+                    "tbr": 600.0,
+                    "url": "https://example.org/muxed-360.mp4",
+                ],
+            ]
+        ]
+        #expect(CutStreamSelector.previewURL(from: info)?.absoluteString == "https://example.org/muxed-720.mp4")
+
+        let directInfo: [String: Any] = [
+            "url": "https://example.org/direct.mp4",
+            "ext": "mp4",
+            "vcodec": "h264",
+            "acodec": "aac",
+        ]
+        #expect(CutStreamSelector.previewURL(from: directInfo)?.absoluteString == "https://example.org/direct.mp4")
+    }
+
+    @Test func historyContainsAndLibraryFileCanonicalPathAreConsistent() async {
+        await MainActor.run {
+            #expect(!HistoryStore.shared.contains(id: UUID()))
+            let file = LibraryFile(url: URL(fileURLWithPath: "/tmp/a/../b.mp4"), mode: .video, date: .now, size: 123)
+            #expect(file.canonicalPath == "/tmp/b.mp4")
+        }
+    }
+}
+
 @MainActor private final class RecordingScrollResponder: NSResponder {
     var events = 0
     override func scrollWheel(with event: NSEvent) { events += 1 }

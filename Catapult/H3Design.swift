@@ -242,6 +242,7 @@ private struct H3WindowChromeAccessor: NSViewRepresentable {
         window.backgroundColor = .clear
         window.isOpaque = false
         window.isMovableByWindowBackground = false
+        window.hidesOnDeactivate = false
         if #available(macOS 11.0, *) {
             window.titlebarSeparatorStyle = .none
         }
